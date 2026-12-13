@@ -1,11 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"time"
@@ -16,12 +19,17 @@ import (
 )
 
 type compressedProcess struct {
-	PID        int
-	Compressed string
-	Command    string
+	PID                  int
+	Compressed           string
+	Command              string
+	LifetimeSwapInBytes  *int64 `json:",omitempty"`
+	CompressedDeltaBytes *int64 `json:",omitempty"`
 }
 
 type swapReport struct {
+	SampledAt                             time.Time
+	UsedDeltaBytes                        *int64 `json:",omitempty"`
+	AllocatedDeltaBytes                   *int64 `json:",omitempty"`
 	UsedBytes, TotalBytes, AvailableBytes uint64
 	ReclaimThresholdBytes                 *uint64
 	Pressure                              string
@@ -84,7 +92,7 @@ func parseCompressed(data string) ([]compressedProcess, error) {
 			}
 			return r
 		}, strings.Join(fields[2:], " "))
-		rows = append(rows, compressedProcess{pid, fields[1], name})
+		rows = append(rows, compressedProcess{PID: pid, Compressed: fields[1], Command: name})
 	}
 	if !header {
 		return nil, fmt.Errorf("missing top CMPRS table")
@@ -92,43 +100,128 @@ func parseCompressed(data string) ([]compressedProcess, error) {
 	return rows, nil
 }
 
-func runSwap(cmd *cobra.Command) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
-	defer cancel()
-	in, out, err := swapCounters(ctx)
-	if err != nil {
-		return err
+// top rounds CMPRS, so these deltas have the precision of the displayed units.
+func compressedBytes(value string) (int64, bool) {
+	if len(value) < 2 {
+		return 0, false
 	}
-	start := time.Now()
+	unit := strings.IndexByte("BKMGT", value[len(value)-1])
+	if unit < 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(value[:len(value)-1], 10, 63-10*unit)
+	return int64(n) << (10 * unit), err == nil
+}
+
+type processKey struct {
+	pid     int
+	start   unix.Timeval
+	command string
+}
+
+type swapSample struct {
+	report  swapReport
+	in, out uint64
+	sizes   map[processKey]int64
+}
+
+func (sample *swapSample) changes(prev *swapSample, starts map[int]unix.Timeval) {
+	r := &sample.report
+	if !prev.report.SampledAt.IsZero() {
+		used := int64(r.UsedBytes) - int64(prev.report.UsedBytes)
+		allocated := int64(r.TotalBytes) - int64(prev.report.TotalBytes)
+		r.UsedDeltaBytes = &used
+		r.AllocatedDeltaBytes = &allocated
+	}
+	sample.sizes = make(map[processKey]int64, len(r.Processes))
+	for i, p := range r.Processes {
+		start, ok := starts[p.PID]
+		if !ok || start.Sec == 0 {
+			continue
+		}
+		key := processKey{p.PID, start, p.Command}
+		size, ok := compressedBytes(p.Compressed)
+		if !ok {
+			continue
+		}
+		sample.sizes[key] = size
+		if old, ok := prev.sizes[key]; ok {
+			delta := size - old
+			r.Processes[i].CompressedDeltaBytes = &delta
+		}
+	}
+}
+
+func runSwap(cmd *cobra.Command) error {
+	watch := boolFlag(cmd, "watch")
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+	defer stop()
+	var prev swapSample
+	for {
+		started := time.Now()
+		sample, err := sampleSwap(ctx, &prev, watch, boolFlag(cmd, "verbose"))
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := renderSwap(cmd, sample.report, watch); err != nil || !watch {
+			return err
+		}
+		prev = sample
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5*time.Second - time.Since(started)):
+		}
+	}
+}
+
+func sampleSwap(parent context.Context, prev *swapSample, watch, verbose bool) (swapSample, error) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+	var sample swapSample
+	in, out, start := prev.in, prev.out, prev.report.SampledAt
+	if start.IsZero() {
+		var err error
+		in, out, err = swapCounters(ctx)
+		if err != nil {
+			return sample, err
+		}
+		start = time.Now()
+	}
 	args := []string{"-l", "1", "-o", "cmprs", "-stats", "pid,cmprs,command"}
-	if !boolFlag(cmd, "verbose") {
+	if !watch && !verbose {
 		args = append(args, "-n", "10")
 	}
 	top := exec.CommandContext(ctx, "/usr/bin/top", args...)
 	top.Env = append(os.Environ(), "LC_ALL=C")
 	data, err := top.Output()
 	if err != nil {
-		return fmt.Errorf("top: %w", err)
+		return sample, fmt.Errorf("top: %w", err)
 	}
 	endIn, endOut, err := swapCounters(ctx)
 	if err != nil {
-		return err
+		return sample, err
 	}
 	if endIn < in || endOut < out {
-		return fmt.Errorf("swap counters reset during sample")
+		return sample, fmt.Errorf("swap counters reset during sample")
 	}
-	r := swapReport{SampleMillis: time.Since(start).Milliseconds(), SwapInPages: endIn - in, SwapOutPages: endOut - out, Pressure: "unknown"}
+	sample.in, sample.out = endIn, endOut
+	now := time.Now()
+	r := swapReport{SampledAt: now, SampleMillis: now.Sub(start).Milliseconds(), SwapInPages: endIn - in, SwapOutPages: endOut - out, Pressure: "unknown"}
 	r.Processes, err = parseCompressed(string(data))
 	if err != nil {
-		return err
+		return sample, err
 	}
 	// Darwin xsw_usage begins with three uint64 byte counts: total, available, used.
 	usage, err := unix.SysctlRaw("vm.swapusage")
 	if err != nil {
-		return fmt.Errorf("vm.swapusage: %w", err)
+		return sample, fmt.Errorf("vm.swapusage: %w", err)
 	}
 	if len(usage) < 24 {
-		return fmt.Errorf("short vm.swapusage response")
+		return sample, fmt.Errorf("short vm.swapusage response")
 	}
 	r.TotalBytes = binary.NativeEndian.Uint64(usage)
 	r.AvailableBytes = binary.NativeEndian.Uint64(usage[8:])
@@ -146,20 +239,83 @@ func runSwap(cmd *cobra.Command) error {
 			r.Pressure = "critical"
 		}
 	}
-	w := cmd.OutOrStdout()
-	if boolFlag(cmd, "json") {
-		return writeJSON(w, r)
+	sample.report = r
+	if watch {
+		procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+		if err != nil {
+			return sample, fmt.Errorf("read process start times: %w", err)
+		}
+		starts := make(map[int]unix.Timeval, len(procs))
+		for _, p := range procs {
+			starts[int(p.Proc.P_pid)] = p.Proc.P_starttime
+		}
+		sample.changes(prev, starts)
+		if !verbose && len(r.Processes) > 10 {
+			sample.report.Processes = r.Processes[:10]
+		}
 	}
+	if hasSwapLedger {
+		for i, p := range sample.report.Processes {
+			sample.report.Processes[i].LifetimeSwapInBytes = swapInBytes(p.PID)
+		}
+	}
+	return sample, nil
+}
+
+func renderSwap(cmd *cobra.Command, r swapReport, watch bool) error {
+	dest := cmd.OutOrStdout()
+	if boolFlag(cmd, "json") {
+		if watch {
+			return json.NewEncoder(dest).Encode(r)
+		}
+		return writeJSON(dest, r)
+	}
+	w := new(bytes.Buffer)
 	const mib = 1 << 20
+	if watch {
+		if isTerminal(dest) && os.Getenv("TERM") != "dumb" {
+			w.WriteString("\x1b[H\x1b[2J")
+		}
+		fmt.Fprintf(w, "%s    ", r.SampledAt.Format("15:04:05"))
+		if r.UsedDeltaBytes != nil {
+			fmt.Fprintf(w, "Change in MiB    used %+.2f    allocated %+.2f", float64(*r.UsedDeltaBytes)/mib, float64(*r.AllocatedDeltaBytes)/mib)
+		} else {
+			w.WriteString("First sample")
+		}
+		fmt.Fprintln(w)
+	}
 	fmt.Fprintf(w, "Swap used %.1f / %.1f MiB    Memory pressure %s\n", float64(r.UsedBytes)/mib, float64(r.TotalBytes)/mib, r.Pressure)
 	if r.ReclaimThresholdBytes != nil {
 		fmt.Fprintf(w, "Free swap %.1f MiB    Swap file reclaim threshold %.1f MiB\n", float64(r.AvailableBytes)/mib, float64(*r.ReclaimThresholdBytes)/mib)
 	}
 	fmt.Fprintf(w, "Over %d ms    %d pages swapped in    %d pages swapped out\n\n", r.SampleMillis, r.SwapInPages, r.SwapOutPages)
 	fmt.Fprintln(w, "Compressed memory includes pages in RAM. Disk swap by PID is unknown.")
-	fmt.Fprintf(w, "%7s  %8s  %s\n", "PID", "CMPRS", "COMMAND")
-	for _, p := range r.Processes {
-		fmt.Fprintf(w, "%7d  %8s  %s\n", p.PID, p.Compressed, p.Command)
+	heading := ""
+	if watch {
+		heading = "  DELTA MiB"
 	}
-	return nil
+	if hasSwapLedger {
+		fmt.Fprintln(w, "IN MiB is cumulative swap-in history. A dash means unavailable.")
+		heading += "     IN MiB"
+	}
+	fmt.Fprintf(w, "%7s  %8s%s  %s\n", "PID", "CMPRS", heading, "COMMAND")
+	for _, p := range r.Processes {
+		delta := ""
+		if watch {
+			delta = "          -"
+			if p.CompressedDeltaBytes != nil {
+				delta = fmt.Sprintf("  %+9.2f", float64(*p.CompressedDeltaBytes)/mib)
+			}
+		}
+		if hasSwapLedger {
+			if p.LifetimeSwapInBytes == nil {
+				delta += "          -"
+			} else {
+				delta += fmt.Sprintf("  %9.2f", float64(*p.LifetimeSwapInBytes)/mib)
+			}
+		}
+		fmt.Fprintf(w, "%7d  %8s%s  %s\n", p.PID, p.Compressed, delta, p.Command)
+	}
+	_, err := w.WriteTo(dest)
+	return err
 }

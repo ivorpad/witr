@@ -69,6 +69,9 @@ func _genExamples() string {
   # Show only warnings (running as root, public bind, restarts, ...)
   witr dockerd --warnings
 
+  # Monitor macOS swap and changes in compressed memory
+  witr --swap --watch
+
   # List zombie processes, grouped by the parent that should collect them
   witr --zombies
 
@@ -178,6 +181,7 @@ func init() {
 	rootCmd.Flags().Bool("verbose", false, "show extended process information")
 	rootCmd.Flags().BoolP("exact", "x", false, "use exact name matching (no substring search)")
 	rootCmd.Flags().BoolP("interactive", "i", false, "interactive mode (TUI)")
+	rootCmd.Flags().Bool("watch", false, "refresh --swap every five seconds until interrupted")
 	rootCmd.Flags().Bool("swap", false, "show macOS swap activity and rank processes by compressed memory")
 	rootCmd.Flags().Bool("zombies", false, "list zombie processes grouped by the parent that has not collected them")
 	rootCmd.Flags().Bool("suspects", false, "list processes that look left behind (alias --sus; --verbose includes weak signals)")
@@ -203,6 +207,9 @@ type appFlags struct {
 }
 
 func runApp(cmd *cobra.Command, args []string) error {
+	if boolFlag(cmd, "watch") && !boolFlag(cmd, "swap") {
+		return withExitCode(ExitInvalidInput, fmt.Errorf("--watch requires --swap"))
+	}
 	if boolFlag(cmd, "swap") {
 		if len(args) > 0 || hasTargetFlag(cmd) || boolFlag(cmd, "interactive") || boolFlag(cmd, "suspects") || boolFlag(cmd, "zombies") {
 			return withExitCode(ExitInvalidInput, fmt.Errorf("--swap must run alone without a target or other scan mode"))

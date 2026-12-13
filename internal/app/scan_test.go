@@ -36,7 +36,7 @@ func runScanArgs(t *testing.T, args ...string) (string, error) {
 	t.Cleanup(func() {
 		os.Args = oldArgs
 		cmd.SetArgs(nil)
-		for _, name := range []string{"swap", "zombies", "suspects", "json", "verbose", "no-color"} {
+		for _, name := range []string{"watch", "swap", "zombies", "suspects", "json", "verbose", "no-color"} {
 			_ = cmd.Flags().Set(name, "false")
 		}
 		resetTargets()
@@ -74,6 +74,7 @@ func TestScanZombiesJSON(t *testing.T) {
 
 func TestScanRejectsTargetsAndBothModes(t *testing.T) {
 	cases := map[string][]string{
+		"requires --swap":  {"--watch"},
 		"must run alone":   {"--swap", "--sus"},
 		"without a target": {"--swap", "--pid", "1"},
 		"not both":         {"--zombies", "--suspects"},

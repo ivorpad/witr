@@ -38,6 +38,9 @@ witr [process name...] [flags]
   # Show only warnings (running as root, public bind, restarts, ...)
   witr dockerd --warnings
 
+  # Monitor macOS swap and changes in compressed memory
+  witr --swap --watch
+
   # List zombie processes, grouped by the parent that should collect them
   witr --zombies
 
@@ -92,6 +95,7 @@ witr [process name...] [flags]
       --verbose[=true|false]       show extended process information
   -v, --version[=true|false]       version for witr
       --warnings[=true|false]      show only warnings
+      --watch[=true|false]         refresh --swap every five seconds until interrupted
       --zombies[=true|false]       list zombie processes grouped by the parent that has not collected them
 ```
 

@@ -1,10 +1,11 @@
 .PHONY: build test lint docs man clean
 
+CGO_ENABLED := 0
 BINARY := witr
 CMD    := ./cmd/witr
 
 build:
-	CGO_ENABLED=0 go build -o $(BINARY) $(CMD)
+	CGO_ENABLED=$(CGO_ENABLED) go build -o $(BINARY) $(CMD)
 
 test:
 	go test ./...

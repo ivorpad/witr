@@ -895,6 +895,7 @@ Every JSON shape is listed in [7.3 JSON Output](#73-json-output).
   -p, --pid strings      pid(s) to look up (repeatable)
   -o, --port strings     port(s) to look up (repeatable)
   -s, --short            show only ancestry
+      --watch            refresh --swap every five seconds
       --swap             show macOS swap activity and rank processes by compressed memory
       --suspects         list processes that look left behind (alias --sus)
   -t, --tree             show only ancestry as a tree
@@ -915,6 +916,12 @@ The TUI is launched if no arguments or relevant flags (`--pid`, `--port`, `--fil
 ### Checking swap on macOS
 
 `witr --swap` reads system swap usage and measures page transfers over the time it takes to sample the ten largest compressed processes with `top`. Use `--verbose` for all processes with compressed memory or `--json` for scripts. Zero transfers only describes the sample interval. When the kernel exposes its swap file reclaim threshold, compare it with free space inside allocated swap files. Crossing that threshold does not guarantee a file will be released.
+
+Run `witr --swap --watch` to refresh every five seconds until Ctrl-C. The first report samples activity during the initial scan. Later reports count all transfers since the previous sample, including the wait. A drop in allocated swap shows a net reduction in file capacity. Used swap can fall independently.
+
+The process delta compares rounded CMPRS readings for the same PID, start time and command across consecutive samples. A dash means no comparable reading. Add `--verbose` to see beyond the top ten. With `--json`, watch writes one JSON object per line. Deltas are in bytes and unavailable deltas are omitted.
+
+On macOS, build with `make build CGO_ENABLED=1` for the extra IN MiB column (`LifetimeSwapInBytes` in JSON). It reads the Mach task swap-in ledger without admin privileges. [XNU credits a page](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor.c#L5048-L5052) when the task retrieves it from a previously swapped-in segment. This cumulative count cannot measure current disk occupancy or physical I/O bytes. Restricted processes show a dash and omit the JSON field. The default static build skips the ledger.
 
 The CMPRS column includes compressed pages that may still be in RAM. It cannot tell you how much disk swap a PID owns or how much space quitting it would free. Use `witr --pid 1234` to trace a process to its launcher. The scan requires no admin privileges and leaves processes and swap files alone.
 
