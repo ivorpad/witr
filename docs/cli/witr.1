@@ -1,5 +1,5 @@
 .nh
-.TH "WITR" "1" "Nov 2026" "" ""
+.TH "WITR" "1" "Dec 2026" "" ""
 
 .SH NAME
 witr - Why is this running?
@@ -60,6 +60,10 @@ witr explains why a process or port is running by tracing its ancestry.
 .PP
 \fB--suspects\fP[=false]
 	list processes that look left behind (alias --sus; --verbose includes weak signals)
+
+.PP
+\fB--swap\fP[=false]
+	show macOS swap activity and rank processes by compressed memory
 
 .PP
 \fB-t\fP, \fB--tree\fP[=false]

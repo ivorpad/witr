@@ -560,6 +560,7 @@ Running `witr` without any arguments or with the `-i` flag launches the **Intera
   -p, --pid strings      pid(s) to look up (repeatable)
   -o, --port strings     port(s) to look up (repeatable)
   -s, --short            show only ancestry
+      --swap             show macOS swap activity and rank processes by compressed memory
       --suspects         list processes that look left behind (alias --sus)
   -t, --tree             show only ancestry as a tree
       --verbose          show extended process information
@@ -575,6 +576,12 @@ All target flags (`--pid`, `--port`, `--file`, `--container`) are repeatable and
 The `--container` flag searches across Docker, Podman, nerdctl, K8s/crictl, Incus, LXC, LXD, and FreeBSD jails, and matches against container name, image, command, and compose project/service labels, or a container ID (full, short, or a prefix of at least 4 characters).
 
 The TUI is launched if no arguments or relevant flags (`--pid`, `--port`, `--file`, `--container`) are provided, or if the `--interactive` flag is explicitly used. It needs a terminal: run without one (from a script, a pipe or CI) and witr exits with code 4 and asks for a target instead. An output mode with no target (`witr --json`, `--short`, `--tree`, `--warnings`, `--verbose` or `--env`) also exits with code 4 and asks for a target, rather than opening the TUI.
+
+### Checking swap on macOS
+
+`witr --swap` reads system swap usage and measures page transfers over the time it takes to sample the ten largest compressed processes with `top`. Use `--verbose` for all processes with compressed memory or `--json` for scripts. Zero transfers only describes the sample interval. When the kernel exposes its swap file reclaim threshold, compare it with free space inside allocated swap files. Crossing that threshold does not guarantee a file will be released.
+
+The CMPRS column includes compressed pages that may still be in RAM. It cannot tell you how much disk swap a PID owns or how much space quitting it would free. Use `witr --pid 1234` to trace a process to its launcher. The scan requires no admin privileges and leaves processes and swap files alone.
 
 ### Finding zombies and leftover processes
 

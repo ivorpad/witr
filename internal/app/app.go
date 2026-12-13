@@ -178,6 +178,7 @@ func init() {
 	rootCmd.Flags().Bool("verbose", false, "show extended process information")
 	rootCmd.Flags().BoolP("exact", "x", false, "use exact name matching (no substring search)")
 	rootCmd.Flags().BoolP("interactive", "i", false, "interactive mode (TUI)")
+	rootCmd.Flags().Bool("swap", false, "show macOS swap activity and rank processes by compressed memory")
 	rootCmd.Flags().Bool("zombies", false, "list zombie processes grouped by the parent that has not collected them")
 	rootCmd.Flags().Bool("suspects", false, "list processes that look left behind (alias --sus; --verbose includes weak signals)")
 	rootCmd.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
@@ -202,6 +203,12 @@ type appFlags struct {
 }
 
 func runApp(cmd *cobra.Command, args []string) error {
+	if boolFlag(cmd, "swap") {
+		if len(args) > 0 || hasTargetFlag(cmd) || boolFlag(cmd, "interactive") || boolFlag(cmd, "suspects") || boolFlag(cmd, "zombies") {
+			return withExitCode(ExitInvalidInput, fmt.Errorf("--swap must run alone without a target or other scan mode"))
+		}
+		return runSwap(cmd)
+	}
 	interactiveFlag, _ := cmd.Flags().GetBool("interactive")
 	if interactiveFlag {
 		return runInteractive(orderedTargets(cmd, os.Args[1:], args), boolFlag(cmd, "exact"))

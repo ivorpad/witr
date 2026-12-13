@@ -87,6 +87,7 @@ witr [process name...] [flags]
   -o, --port strings               port(s) to look up (repeatable)
   -s, --short[=true|false]         show only ancestry
       --suspects[=true|false]      list processes that look left behind (alias --sus; --verbose includes weak signals)
+      --swap[=true|false]          show macOS swap activity and rank processes by compressed memory
   -t, --tree[=true|false]          show only ancestry as a tree
       --verbose[=true|false]       show extended process information
       --warnings[=true|false]      show only warnings
