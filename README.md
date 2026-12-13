@@ -919,9 +919,20 @@ The TUI is launched if no arguments or relevant flags (`--pid`, `--port`, `--fil
 
 Run `witr --swap --watch` to refresh every five seconds until Ctrl-C. The first report samples activity during the initial scan. Later reports count all transfers since the previous sample, including the wait. A drop in allocated swap shows a net reduction in file capacity. Used swap can fall independently.
 
-The process delta compares rounded CMPRS readings for the same PID, start time and command across consecutive samples. A dash means no comparable reading. Add `--verbose` to see beyond the top ten. With `--json`, watch writes one JSON object per line. Deltas are in bytes and unavailable deltas are omitted.
+The system summary shows disk space used and allocated from `vm.swapusage`. Where available, `vm.compressor.pages_swapped` supplies the count of pages currently on disk (`DiskResidentPages`). Multiplying by the host page size gives their size before compression (`DiskLogicalBytes`).
 
-On macOS, build with `make build CGO_ENABLED=1` for the extra IN MiB column (`LifetimeSwapInBytes` in JSON). It reads the Mach task swap-in ledger without admin privileges. [XNU credits a page](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor.c#L5048-L5052) when the task retrieves it from a previously swapped-in segment. This cumulative count cannot measure current disk occupancy or physical I/O bytes. Restricted processes show a dash and omit the JSON field. The default static build skips the ledger.
+Build with `make build CGO_ENABLED=1` for the two IN columns. This uses the private macOS `ledger()` API with a Mach task fallback. The default static build skips the task ledger.
+
+| Column | Meaning | JSON |
+| --- | --- | --- |
+| CMPRS | Current compressed memory rounded by `top` | `Compressed` |
+| CMPRS Δ MiB | Change in that rounded reading since the previous sample | `CompressedDeltaBytes` |
+| IN MiB | Cumulative swap-ins credited to this task | `LifetimeSwapInBytes` |
+| IN Δ MiB | New swap-ins credited since the previous sample | `SwapInDeltaBytes` |
+
+Watch ranks processes by new swap-ins, then by compressed memory. It includes a process that just swapped in its last compressed page. Deltas require consecutive readings for the same PID, start time and command. A dash means unavailable. Watch with `--json` writes one object per line and omits unavailable fields.
+
+[XNU credits a page](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/vm/vm_compressor.c#L5048-L5052) when the task retrieves it from a previously swapped-in segment. This can happen after the disk read. IN values cannot measure current disk occupancy or physical I/O bytes.
 
 The CMPRS column includes compressed pages that may still be in RAM. It cannot tell you how much disk swap a PID owns or how much space quitting it would free. Use `witr --pid 1234` to trace a process to its launcher. The scan requires no admin privileges and leaves processes and swap files alone.
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type compressedProcess struct {
 	PID                  int
 	Compressed           string
 	Command              string
+	SwapInDeltaBytes     *int64 `json:",omitempty"`
 	LifetimeSwapInBytes  *int64 `json:",omitempty"`
 	CompressedDeltaBytes *int64 `json:",omitempty"`
 }
@@ -31,6 +33,8 @@ type swapReport struct {
 	UsedDeltaBytes                        *int64 `json:",omitempty"`
 	AllocatedDeltaBytes                   *int64 `json:",omitempty"`
 	UsedBytes, TotalBytes, AvailableBytes uint64
+	DiskResidentPages                     *uint64 `json:",omitempty"`
+	DiskLogicalBytes                      *uint64 `json:",omitempty"`
 	ReclaimThresholdBytes                 *uint64
 	Pressure                              string
 	SampleMillis                          int64
@@ -70,7 +74,7 @@ func parseCounters(data string) (uint64, uint64, error) {
 	return in, out, nil
 }
 
-func parseCompressed(data string) ([]compressedProcess, error) {
+func parseCompressed(data string, includeZero bool) ([]compressedProcess, error) {
 	rows := []compressedProcess{}
 	header := false
 	for _, line := range strings.Split(data, "\n") {
@@ -83,7 +87,7 @@ func parseCompressed(data string) ([]compressedProcess, error) {
 			continue
 		}
 		pid, err := strconv.Atoi(fields[0])
-		if err != nil || pid < 0 || fields[1] == "0B" || fields[1] == "0" {
+		if err != nil || pid < 0 || (!includeZero && (fields[1] == "0B" || fields[1] == "0")) {
 			continue
 		}
 		name := strings.Map(func(r rune) rune {
@@ -123,6 +127,7 @@ type swapSample struct {
 	report  swapReport
 	in, out uint64
 	sizes   map[processKey]int64
+	swapIns map[processKey]int64
 }
 
 func (sample *swapSample) changes(prev *swapSample, starts map[int]unix.Timeval) {
@@ -133,6 +138,7 @@ func (sample *swapSample) changes(prev *swapSample, starts map[int]unix.Timeval)
 		r.UsedDeltaBytes = &used
 		r.AllocatedDeltaBytes = &allocated
 	}
+	sample.swapIns = make(map[processKey]int64, len(r.Processes))
 	sample.sizes = make(map[processKey]int64, len(r.Processes))
 	for i, p := range r.Processes {
 		start, ok := starts[p.PID]
@@ -140,6 +146,13 @@ func (sample *swapSample) changes(prev *swapSample, starts map[int]unix.Timeval)
 			continue
 		}
 		key := processKey{p.PID, start, p.Command}
+		if current := p.LifetimeSwapInBytes; current != nil {
+			sample.swapIns[key] = *current
+			if old, ok := prev.swapIns[key]; ok && *current >= old {
+				delta := *current - old
+				r.Processes[i].SwapInDeltaBytes = &delta
+			}
+		}
 		size, ok := compressedBytes(p.Compressed)
 		if !ok {
 			continue
@@ -211,7 +224,7 @@ func sampleSwap(parent context.Context, prev *swapSample, watch, verbose bool) (
 	sample.in, sample.out = endIn, endOut
 	now := time.Now()
 	r := swapReport{SampledAt: now, SampleMillis: now.Sub(start).Milliseconds(), SwapInPages: endIn - in, SwapOutPages: endOut - out, Pressure: "unknown"}
-	r.Processes, err = parseCompressed(string(data))
+	r.Processes, err = parseCompressed(string(data), watch && hasSwapLedger)
 	if err != nil {
 		return sample, err
 	}
@@ -239,6 +252,14 @@ func sampleSwap(parent context.Context, prev *swapSample, watch, verbose bool) (
 			r.Pressure = "critical"
 		}
 	}
+	if raw, err := unix.SysctlRaw("vm.compressor.pages_swapped"); err == nil {
+		r.DiskResidentPages, r.DiskLogicalBytes = diskPages(raw, uint64(os.Getpagesize()))
+	}
+	if hasSwapLedger {
+		for i, p := range r.Processes {
+			r.Processes[i].LifetimeSwapInBytes = swapInBytes(p.PID)
+		}
+	}
 	sample.report = r
 	if watch {
 		procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
@@ -250,16 +271,55 @@ func sampleSwap(parent context.Context, prev *swapSample, watch, verbose bool) (
 			starts[int(p.Proc.P_pid)] = p.Proc.P_starttime
 		}
 		sample.changes(prev, starts)
-		if !verbose && len(r.Processes) > 10 {
-			sample.report.Processes = r.Processes[:10]
-		}
-	}
-	if hasSwapLedger {
-		for i, p := range sample.report.Processes {
-			sample.report.Processes[i].LifetimeSwapInBytes = swapInBytes(p.PID)
-		}
+		sample.report.Processes = watchRows(r.Processes, verbose)
 	}
 	return sample, nil
+}
+
+func diskPages(raw []byte, pageSize uint64) (*uint64, *uint64) {
+	var pages uint64
+	switch len(raw) {
+	case 4:
+		pages = uint64(binary.NativeEndian.Uint32(raw))
+	case 8:
+		pages = binary.NativeEndian.Uint64(raw)
+	default:
+		return nil, nil
+	}
+	if pageSize == 0 || pages > ^uint64(0)/pageSize {
+		return nil, nil
+	}
+	logical := pages * pageSize
+	return &pages, &logical
+}
+
+// Keep baselines outside the visible top ten, including tasks that have
+// just brought their last compressed page back into memory.
+func watchRows(rows []compressedProcess, verbose bool) []compressedProcess {
+	activity := func(p compressedProcess) int64 {
+		if p.SwapInDeltaBytes == nil {
+			return 0
+		}
+		return *p.SwapInDeltaBytes
+	}
+	shown := rows[:0]
+	for _, p := range rows {
+		if p.Compressed != "0B" && p.Compressed != "0" || activity(p) > 0 {
+			shown = append(shown, p)
+		}
+	}
+	sort.SliceStable(shown, func(i, j int) bool { return activity(shown[i]) > activity(shown[j]) })
+	if !verbose && len(shown) > 10 {
+		return shown[:10]
+	}
+	return shown
+}
+
+func mibColumn(n *int64) string {
+	if n == nil {
+		return "            -"
+	}
+	return fmt.Sprintf("  %11.2f", float64(*n)/(1<<20))
 }
 
 func renderSwap(cmd *cobra.Command, r swapReport, watch bool) error {
@@ -284,7 +344,10 @@ func renderSwap(cmd *cobra.Command, r swapReport, watch bool) error {
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintf(w, "Swap used %.1f / %.1f MiB    Memory pressure %s\n", float64(r.UsedBytes)/mib, float64(r.TotalBytes)/mib, r.Pressure)
+	fmt.Fprintf(w, "Disk swap used %.1f / %.1f MiB    Memory pressure %s\n", float64(r.UsedBytes)/mib, float64(r.TotalBytes)/mib, r.Pressure)
+	if r.DiskResidentPages != nil && r.DiskLogicalBytes != nil {
+		fmt.Fprintf(w, "On disk %d pages    %.1f MiB before compression\n", *r.DiskResidentPages, float64(*r.DiskLogicalBytes)/mib)
+	}
 	if r.ReclaimThresholdBytes != nil {
 		fmt.Fprintf(w, "Free swap %.1f MiB    Swap file reclaim threshold %.1f MiB\n", float64(r.AvailableBytes)/mib, float64(*r.ReclaimThresholdBytes)/mib)
 	}
@@ -292,29 +355,28 @@ func renderSwap(cmd *cobra.Command, r swapReport, watch bool) error {
 	fmt.Fprintln(w, "Compressed memory includes pages in RAM. Disk swap by PID is unknown.")
 	heading := ""
 	if watch {
-		heading = "  DELTA MiB"
+		heading += "  CMPRS Δ MiB"
 	}
 	if hasSwapLedger {
-		fmt.Fprintln(w, "IN MiB is cumulative swap-in history. A dash means unavailable.")
-		heading += "     IN MiB"
+		fmt.Fprintln(w, "IN is cumulative swap-in history. A dash means unavailable.")
+		heading += "       IN MiB"
+		if watch {
+			heading += "     IN Δ MiB"
+		}
 	}
 	fmt.Fprintf(w, "%7s  %8s%s  %s\n", "PID", "CMPRS", heading, "COMMAND")
 	for _, p := range r.Processes {
-		delta := ""
+		cols := ""
 		if watch {
-			delta = "          -"
-			if p.CompressedDeltaBytes != nil {
-				delta = fmt.Sprintf("  %+9.2f", float64(*p.CompressedDeltaBytes)/mib)
-			}
+			cols += mibColumn(p.CompressedDeltaBytes)
 		}
 		if hasSwapLedger {
-			if p.LifetimeSwapInBytes == nil {
-				delta += "          -"
-			} else {
-				delta += fmt.Sprintf("  %9.2f", float64(*p.LifetimeSwapInBytes)/mib)
+			cols += mibColumn(p.LifetimeSwapInBytes)
+			if watch {
+				cols += mibColumn(p.SwapInDeltaBytes)
 			}
 		}
-		fmt.Fprintf(w, "%7d  %8s%s  %s\n", p.PID, p.Compressed, delta, p.Command)
+		fmt.Fprintf(w, "%7d  %8s%s  %s\n", p.PID, p.Compressed, cols, p.Command)
 	}
 	_, err := w.WriteTo(dest)
 	return err
